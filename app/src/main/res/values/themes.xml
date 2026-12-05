@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.YtLow" parent="Theme.AppCompat.NoActionBar">
+        <item name="colorPrimary">#1B2028</item>
+        <item name="colorPrimaryDark">#111418</item>
+        <item name="colorAccent">#E53935</item>
+        <item name="android:windowBackground">#111418</item>
+        <item name="android:textColorPrimary">#F3F5F8</item>
+        <item name="android:textColorSecondary">#9AA4B2</item>
+    </style>
+</resources>
