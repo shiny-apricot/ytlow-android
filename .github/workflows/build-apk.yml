@@ -1,0 +1,80 @@
+name: Build YtLow APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Cache debug keystore for consistent self-updates
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.ytlow-keys/debug.keystore
+          key: ytlow-debug-keystore-v2
+
+      - name: Ensure persistent debug keystore exists
+        run: |
+          mkdir -p /home/runner/.ytlow-keys "$HOME/.android"
+          if [ ! -f /home/runner/.ytlow-keys/debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore /home/runner/.ytlow-keys/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          cp -f /home/runner/.ytlow-keys/debug.keystore "$HOME/.android/debug.keystore"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Run Unit Tests and Build Debug APKs
+        env:
+          YTLOW_DEBUG_KEYSTORE: /home/runner/.ytlow-keys/debug.keystore
+        run: |
+          gradle test assembleDebug --no-daemon
+          keytool -printcert -jarfile app/build/outputs/apk/debug/app-arm64-v8a-debug.apk | grep -E "Owner:|SHA256:" || true
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ytlow-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG="v${VER}"
+          NOTES="YtLow ${TAG}: Sabitlenmiş güncelleme imzası (YTLOW_DEBUG_KEYSTORE), resmi PackageInstaller.Session kurulumu ve başarısız güncellemede otomatik indirme sayfası yönlendirmesi. Modern Android telefonlar için app-arm64-v8a-debug.apk dosyasını indirin."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" app/build/outputs/apk/debug/*.apk --clobber
+            gh release edit "$TAG" --target "${{ github.sha }}" --title "YtLow ${TAG}" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" app/build/outputs/apk/debug/*.apk \
+              --target "${{ github.sha }}" \
+              --title "YtLow ${TAG}" \
+              --notes "$NOTES" \
+              --latest
+          fi
