@@ -34,6 +34,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -70,6 +71,11 @@ data class DownloadedMediaItem(
 class MainActivity : AppCompatActivity() {
 
     private lateinit var tvVersion: TextView
+    private lateinit var btnMenu: Button
+    private lateinit var bannerUpdate: LinearLayout
+    private lateinit var tvBannerUpdate: TextView
+    private lateinit var btnBannerUpdate: Button
+    private lateinit var btnBannerDismiss: Button
     private lateinit var btnTabBrowse: Button
     private lateinit var btnTabDownloads: Button
     private lateinit var paneBrowse: LinearLayout
@@ -105,9 +111,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvDownloadsEmpty: TextView
     private lateinit var lvDownloads: ListView
 
-    private lateinit var btnUpdateEngine: Button
-    private lateinit var btnUpdateApp: Button
-
     private val ytdlExecutor = Executors.newSingleThreadExecutor()
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val currentResults = mutableListOf<SearchItem>()
@@ -129,6 +132,7 @@ class MainActivity : AppCompatActivity() {
 
     private var activePreview: VideoPreview? = null
     private var isDescExpanded = false
+    private var suppressMp4InfoPrompt = false
     private var pendingDownloadUrl: String? = null
     private var pendingPreviewUrl: String? = null
     private var isActivityResumed = false
@@ -179,6 +183,11 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         tvVersion = findViewById(R.id.tvVersion)
+        btnMenu = findViewById(R.id.btnMenu)
+        bannerUpdate = findViewById(R.id.bannerUpdate)
+        tvBannerUpdate = findViewById(R.id.tvBannerUpdate)
+        btnBannerUpdate = findViewById(R.id.btnBannerUpdate)
+        btnBannerDismiss = findViewById(R.id.btnBannerDismiss)
         btnTabBrowse = findViewById(R.id.btnTabBrowse)
         btnTabDownloads = findViewById(R.id.btnTabDownloads)
         paneBrowse = findViewById(R.id.paneBrowse)
@@ -214,9 +223,6 @@ class MainActivity : AppCompatActivity() {
         tvDownloadsEmpty = findViewById(R.id.tvDownloadsEmpty)
         lvDownloads = findViewById(R.id.lvDownloads)
 
-        btnUpdateEngine = findViewById(R.id.btnUpdateEngine)
-        btnUpdateApp = findViewById(R.id.btnUpdateApp)
-
         tvVersion.text = "v${BuildConfig.VERSION_NAME}"
 
         qualityAdapter = ArrayAdapter(
@@ -237,6 +243,13 @@ class MainActivity : AppCompatActivity() {
         cbAudioOnly.setOnCheckedChangeListener { _, _ ->
             refreshQualitySpinnerLabels()
             activePreview?.let { updatePreviewDownloadButtonLabel(it) }
+        }
+        cbPreferMp4.setOnCheckedChangeListener { _, isChecked ->
+            if (!isChecked || suppressMp4InfoPrompt) return@setOnCheckedChangeListener
+            val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            if (!prefs.getBoolean(KEY_HIDE_MP4_INFO, false)) {
+                showMp4InfoDialog()
+            }
         }
 
         resultsAdapter = SearchResultAdapter(this, currentResults)
@@ -269,6 +282,7 @@ class MainActivity : AppCompatActivity() {
         )
         initializeEngine()
         loadDownloadedFiles()
+        checkForAppUpdateSilently()
 
         btnPaste.setOnClickListener { pasteFromClipboard() }
         btnPreviewOrSearch.setOnClickListener { triggerPreviewOrSearch() }
@@ -311,14 +325,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        btnUpdateEngine.setOnClickListener {
-            if (!engineReady || isBusy) return@setOnClickListener
-            updateEngine(silentIfUpToDate = false)
+        btnMenu.setOnClickListener { anchor ->
+            showHeaderMenu(anchor)
         }
 
-        btnUpdateApp.setOnClickListener {
-            if (isBusy) return@setOnClickListener
-            checkAndInstallAppUpdate()
+        btnBannerUpdate.setOnClickListener {
+            bannerUpdate.visibility = View.GONE
+            if (!isBusy) {
+                checkAndInstallAppUpdate()
+            }
+        }
+
+        btnBannerDismiss.setOnClickListener {
+            bannerUpdate.visibility = View.GONE
         }
 
         lvResults.setOnItemClickListener { _, _, position, _ ->
@@ -533,13 +552,57 @@ class MainActivity : AppCompatActivity() {
     private fun fetchPreview(url: String) {
         val playlistMode = YtLowCore.shouldDownloadPlaylist(url, cbPlaylist.isChecked)
         val cacheKey = "$url|pl=$playlistMode"
-        val cached = previewCache[cacheKey]
+        val cached = synchronized(previewCache) { previewCache[cacheKey] }
         if (cached != null) {
             renderPreviewCard(cached.first, cached.second)
             tvStatus.text = "Önizleme önbellekten açıldı."
             return
         }
 
+        val ytVideoId = YtLowCore.extractYouTubeVideoId(url)
+        if (!playlistMode && ytVideoId != null) {
+            setBusyState(true, "Hızlı önizleme alınıyor...", cancellable = false)
+            ioExecutor.execute {
+                val fastPreview = try {
+                    YtLowCore.parseInnerTubePlayerJson(fetchInnerTubePlayerJson(ytVideoId), url)
+                } catch (_: Exception) {
+                    null
+                } ?: try {
+                    YtLowCore.parseOEmbedJson(fetchOEmbedJson(ytVideoId), ytVideoId, url)
+                } catch (_: Exception) {
+                    null
+                }
+
+                if (fastPreview != null) {
+                    val bitmap = fetchBitmapOrNull(fastPreview.thumbnailUrl)
+                    cachePreview(cacheKey, fastPreview, bitmap)
+                    runOnUiThread {
+                        renderPreviewCard(fastPreview, bitmap)
+                        val note = if (fastPreview.sizeSummary != null) {
+                            "Hızlı önizleme hazır. Kalite seçip indirebilirsin."
+                        } else {
+                            "Temel önizleme hazır. Kalite seçip indirebilirsin."
+                        }
+                        setBusyState(false, note, cancellable = false)
+                    }
+                    return@execute
+                }
+
+                runOnUiThread {
+                    if (engineReady) {
+                        fetchPreviewViaYtDlp(url, cacheKey, playlistMode = false)
+                    } else {
+                        setBusyState(false, "Önizleme alınamadı (motor hazırlanıyor).", cancellable = false)
+                    }
+                }
+            }
+            return
+        }
+
+        fetchPreviewViaYtDlp(url, cacheKey, playlistMode)
+    }
+
+    private fun fetchPreviewViaYtDlp(url: String, cacheKey: String, playlistMode: Boolean) {
         val pid = "ytlow_preview_${System.currentTimeMillis()}"
         activeProcessId = pid
         setBusyState(true, "Video bilgileri alınıyor...", cancellable = true)
@@ -569,11 +632,7 @@ class MainActivity : AppCompatActivity() {
                     ?: throw IOException("Video bilgisi okunamadı.")
 
                 val bitmap = fetchBitmapOrNull(preview.thumbnailUrl)
-                previewCache[cacheKey] = preview to bitmap
-                if (previewCache.size > 12) {
-                    val oldestKey = previewCache.keys.firstOrNull()
-                    if (oldestKey != null) previewCache.remove(oldestKey)
-                }
+                cachePreview(cacheKey, preview, bitmap)
 
                 runOnUiThread {
                     renderPreviewCard(preview, bitmap)
@@ -587,6 +646,16 @@ class MainActivity : AppCompatActivity() {
                 if (activeProcessId == pid) {
                     activeProcessId = null
                 }
+            }
+        }
+    }
+
+    private fun cachePreview(cacheKey: String, preview: VideoPreview, bitmap: Bitmap?) {
+        synchronized(previewCache) {
+            previewCache[cacheKey] = preview to bitmap
+            if (previewCache.size > 12) {
+                val oldestKey = previewCache.keys.firstOrNull()
+                if (oldestKey != null) previewCache.remove(oldestKey)
             }
         }
     }
@@ -683,6 +752,91 @@ class MainActivity : AppCompatActivity() {
             "Playlisti İndir ($label)"
         } else {
             "Bu Videoyu İndir ($label)"
+        }
+    }
+
+    private fun showHeaderMenu(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menu.add(0, MENU_APP_UPDATE, 0, "Uygulama Güncelle")
+        popup.menu.add(0, MENU_ENGINE_UPDATE, 1, "Motoru Güncelle (yt-dlp)")
+        popup.menu.add(0, MENU_OPEN_RELEASES, 2, "İndirme Sayfasını Aç (GitHub)")
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                MENU_APP_UPDATE -> {
+                    if (isBusy) {
+                        Toast.makeText(this, "Devam eden işlem bitene kadar bekleyin.", Toast.LENGTH_SHORT).show()
+                    } else {
+                        checkAndInstallAppUpdate()
+                    }
+                    true
+                }
+                MENU_ENGINE_UPDATE -> {
+                    if (!engineReady || isBusy) {
+                        Toast.makeText(this, "Motor henüz hazır değil veya işlem sürüyor.", Toast.LENGTH_SHORT).show()
+                    } else {
+                        updateEngine(silentIfUpToDate = false)
+                    }
+                    true
+                }
+                MENU_OPEN_RELEASES -> {
+                    val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(lastReleasePageUrl))
+                    try {
+                        startActivity(browserIntent)
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(this, "Tarayıcı açılamadı: $lastReleasePageUrl", Toast.LENGTH_LONG).show()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun showMp4InfoDialog() {
+        if (isDestroyed || isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle("MP4 Uyumluluk Modu")
+            .setMessage(
+                "Varsayılan modda (işaretsiz) YtLow en düşük veri tüketimi için WebM/Opus formatını seçer (%20-40 daha küçük dosya).\n\n" +
+                    "MP4 kutucuğu işaretlendiğinde ise eski telefonlar, TV'ler veya WhatsApp paylaşımıyla tam uyumlu MP4 video (ve ses modunda M4A) indirilir; ancak dosya boyutu biraz daha büyük olabilir."
+            )
+            .setPositiveButton("Anladım", null)
+            .setNegativeButton("Vazgeç") { _, _ ->
+                suppressMp4InfoPrompt = true
+                cbPreferMp4.isChecked = false
+                suppressMp4InfoPrompt = false
+            }
+            .setNeutralButton("Tekrar gösterme") { _, _ ->
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_HIDE_MP4_INFO, true)
+                    .apply()
+            }
+            .show()
+    }
+
+    private fun checkForAppUpdateSilently() {
+        ioExecutor.execute {
+            try {
+                val releaseJson = fetchTextUrl(GITHUB_LATEST_RELEASE_API)
+                val obj = JSONObject(releaseJson)
+                val remoteHtmlUrl = obj.optString("html_url", "").trim()
+                if (remoteHtmlUrl.startsWith("https://")) {
+                    lastReleasePageUrl = remoteHtmlUrl
+                }
+                val remoteTag = obj.optString("tag_name", "").trim()
+                if (YtLowCore.isNewerVersion(remoteTag, BuildConfig.VERSION_NAME)) {
+                    runOnUiThread {
+                        if (!isDestroyed && !isFinishing) {
+                            tvBannerUpdate.text = "Yeni sürüm $remoteTag mevcut!"
+                            bannerUpdate.visibility = View.VISIBLE
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Keep silent when offline or rate-limited on startup.
+            }
         }
     }
 
@@ -1345,6 +1499,62 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun fetchInnerTubePlayerJson(videoId: String): String {
+        val payload = JSONObject().apply {
+            put("videoId", videoId)
+            put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject().apply {
+                        put("clientName", "ANDROID")
+                        put("clientVersion", "20.10.38")
+                        put("hl", "tr")
+                        put("gl", "TR")
+                    }
+                )
+            )
+        }.toString()
+        val conn = (URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 8000
+            readTimeout = 8000
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty(
+                "User-Agent",
+                "com.google.android.youtube/20.10.38 (Linux; U; Android 14)"
+            )
+        }
+        try {
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                throw IOException("InnerTube HTTP ${conn.responseCode}")
+            }
+            return conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchOEmbedJson(videoId: String): String {
+        val urlStr = "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=$videoId&format=json"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 6000
+            readTimeout = 6000
+            setRequestProperty("User-Agent", "YtLow-Android/${BuildConfig.VERSION_NAME}")
+        }
+        try {
+            if (conn.responseCode !in 200..299) {
+                throw IOException("oEmbed HTTP ${conn.responseCode}")
+            }
+            return conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun downloadFileWithProgress(urlStr: String, destFile: File) {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20000
@@ -1390,8 +1600,7 @@ class MainActivity : AppCompatActivity() {
         btnDirectDownload.isEnabled = !busy
         btnPreviewDownload.isEnabled = !busy
         btnPaste.isEnabled = !busy
-        btnUpdateEngine.isEnabled = !busy
-        btnUpdateApp.isEnabled = !busy
+        btnBannerUpdate.isEnabled = !busy
         btnCancel.visibility = if (busy && cancellable) View.VISIBLE else View.GONE
         progressBar.visibility = if (busy) View.VISIBLE else View.GONE
         if (busy) {
@@ -1460,8 +1669,12 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val REQ_WRITE_STORAGE = 1001
         private const val SESSION_REQ_CODE = 1002
+        private const val MENU_APP_UPDATE = 1
+        private const val MENU_ENGINE_UPDATE = 2
+        private const val MENU_OPEN_RELEASES = 3
         private const val PREFS_NAME = "ytlow_prefs"
         private const val KEY_YTDLP_UPDATED_ONCE = "ytdlp_updated_once"
+        private const val KEY_HIDE_MP4_INFO = "hide_mp4_info"
         private const val GITHUB_LATEST_RELEASE_API =
             "https://api.github.com/repos/shiny-apricot/ytlow-android/releases/latest"
         private const val GITHUB_LATEST_RELEASE_PAGE =

@@ -262,4 +262,100 @@ class YtLowCoreTest {
         assertEquals("Up", parsed[1].channel)
         assertNull(parsed[1].durationSec)
     }
+
+    @Test
+    fun fastYouTubeVideoIdAndInnerTubeAndOEmbedParsing() {
+        assertEquals(
+            "H5mpCESr1fs",
+            YtLowCore.extractYouTubeVideoId("https://youtu.be/H5mpCESr1fs")
+        )
+        assertEquals(
+            "H5mpCESr1fs",
+            YtLowCore.extractYouTubeVideoId("https://www.youtube.com/watch?v=H5mpCESr1fs&t=30")
+        )
+        assertEquals(
+            "dQw4w9WgXcQ",
+            YtLowCore.extractYouTubeVideoId("https://www.youtube.com/shorts/dQw4w9WgXcQ")
+        )
+        assertEquals(
+            "dQw4w9WgXcQ",
+            YtLowCore.extractYouTubeVideoId("https://www.youtube.com/live/dQw4w9WgXcQ")
+        )
+        assertNull(YtLowCore.extractYouTubeVideoId("https://vimeo.com/12345"))
+
+        val innerTubeJson = """
+            {
+              "playabilityStatus": {"status": "OK"},
+              "videoDetails": {
+                "videoId": "H5mpCESr1fs",
+                "title": "İhlas Sohbeti",
+                "author": "Kastamonu Tefekkür",
+                "lengthSeconds": "2377",
+                "viewCount": "627",
+                "shortDescription": "Açıklama metni",
+                "thumbnail": {
+                  "thumbnails": [
+                    {"url": "https://i.ytimg.com/vi/H5mpCESr1fs/default.jpg", "width": 120, "height": 90}
+                  ]
+                }
+              },
+              "streamingData": {
+                "formats": [
+                  {
+                    "itag": 18,
+                    "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
+                    "height": 360,
+                    "contentLength": "30535084",
+                    "bitrate": 102791
+                  }
+                ],
+                "adaptiveFormats": [
+                  {
+                    "itag": 249,
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "contentLength": "12593011",
+                    "bitrate": 49930
+                  },
+                  {
+                    "itag": 244,
+                    "mimeType": "video/webm; codecs=\"vp9\"",
+                    "height": 480,
+                    "contentLength": "2321000",
+                    "bitrate": 16917
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val preview = YtLowCore.parseInnerTubePlayerJson(innerTubeJson, "https://youtu.be/H5mpCESr1fs")
+        assertNotNull(preview)
+        assertEquals("İhlas Sohbeti", preview!!.title)
+        assertEquals("Kastamonu Tefekkür", preview.channel)
+        assertEquals(2377L, preview.durationSec)
+        assertEquals(627L, preview.viewCount)
+        assertEquals("Açıklama metni", preview.description)
+        assertEquals("https://i.ytimg.com/vi/H5mpCESr1fs/default.jpg", preview.thumbnailUrl)
+        assertNotNull(preview.sizeSummary)
+        assertEquals(12593011L, preview.sizeSummary!!.audioMinBytes)
+        // Lowest/P480 DASH size = 2321000 + 12593011 = 14914011
+        assertEquals(14914011L, preview.sizeSummary!!.videoSizes[QualityPreset.P480])
+
+        val blockedJson = """{"playabilityStatus": {"status": "LOGIN_REQUIRED"}}"""
+        assertNull(YtLowCore.parseInnerTubePlayerJson(blockedJson, "https://youtu.be/H5mpCESr1fs"))
+
+        val oembedJson = """
+            {
+              "title": "İhlas Sohbeti",
+              "author_name": "Kastamonu Tefekkür",
+              "thumbnail_url": "https://i.ytimg.com/vi/H5mpCESr1fs/hqdefault.jpg"
+            }
+        """.trimIndent()
+        val oembedPreview = YtLowCore.parseOEmbedJson(oembedJson, "H5mpCESr1fs", "https://youtu.be/H5mpCESr1fs")
+        assertNotNull(oembedPreview)
+        assertEquals("İhlas Sohbeti", oembedPreview!!.title)
+        assertEquals("Kastamonu Tefekkür", oembedPreview.channel)
+        assertEquals("https://i.ytimg.com/vi/H5mpCESr1fs/default.jpg", oembedPreview.thumbnailUrl)
+        assertNull(oembedPreview.sizeSummary)
+    }
 }

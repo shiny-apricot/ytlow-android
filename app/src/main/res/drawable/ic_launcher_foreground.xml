@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Safe-zone centered minimalist downward arrow -->
+    <path
+        android:fillColor="#F3F5F8"
+        android:pathData="M48,28 L60,28 L60,52 L71,52 L54,71 L37,52 L48,52 Z" />
+
+    <!-- Minimal data bar beneath arrow -->
+    <path
+        android:fillColor="#D9EFE8"
+        android:pathData="M34,76 L74,76 Q77,76 77,79 Q77,82 74,82 L34,82 Q31,82 31,79 Q31,76 34,76 Z" />
+</vector>

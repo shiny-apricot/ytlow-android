@@ -60,6 +60,7 @@ object YtLowCore {
 
     private val urlRegex = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
     private val ytIdRegex = Regex("""^[A-Za-z0-9_-]{11}$""")
+    private val codecsRegex = Regex("""codecs="([^"]+)"""")
     private val trailingIdSuffixRegex = Regex("""\s+\[[A-Za-z0-9_-]{6,15}]$""")
 
     fun isUrl(text: String): Boolean {
@@ -92,6 +93,25 @@ object YtLowCore {
         }
         val trimmed = sharedText.trim()
         return if (isUrl(trimmed)) normalizeUrl(trimmed) else null
+    }
+
+    fun extractYouTubeVideoId(url: String): String? {
+        val uri = parseUriOrNull(normalizeUrl(url)) ?: return null
+        val host = (uri.host ?: "").lowercase(Locale.ROOT)
+        val segments = (uri.path ?: "").trim('/').split('/').filter { it.isNotEmpty() }
+        if (host == "youtu.be") {
+            return segments.firstOrNull()?.takeIf { ytIdRegex.matches(it) }
+        }
+        val isYouTubeHost = host == "youtube.com" || host.endsWith(".youtube.com")
+        if (!isYouTubeHost) return null
+        val queryId = queryParam(uri, "v")?.trim()
+        if (!queryId.isNullOrEmpty() && ytIdRegex.matches(queryId)) {
+            return queryId
+        }
+        if (segments.size >= 2 && segments[0] in setOf("shorts", "live", "embed", "v")) {
+            return segments[1].takeIf { ytIdRegex.matches(it) }
+        }
+        return null
     }
 
     fun isDedicatedPlaylistUrl(url: String): Boolean {
@@ -434,6 +454,130 @@ object YtLowCore {
             url = resolvedUrl,
             sizeSummary = sizeSummary,
         )
+    }
+
+    fun parseInnerTubePlayerJson(jsonText: String, fallbackUrl: String): VideoPreview? {
+        val obj = try {
+            JSONObject(jsonText)
+        } catch (_: Exception) {
+            return null
+        }
+        val status = obj.optJSONObject("playabilityStatus")?.optString("status", "")?.trim().orEmpty()
+        if (status.isNotEmpty() && !status.equals("OK", ignoreCase = true)) {
+            return null
+        }
+        val details = obj.optJSONObject("videoDetails") ?: return null
+        val videoId = details.optString("videoId", "").trim()
+        if (videoId.isEmpty()) return null
+
+        val title = details.optString("title", "").trim().ifEmpty { "(başlıksız)" }
+        val channel = details.optString("author", "").trim().ifEmpty { "bilinmeyen" }
+        val durationSec = parseFlexibleLong(details.opt("lengthSeconds"))?.takeIf { it >= 0L }
+        val viewCount = parseFlexibleLong(details.opt("viewCount"))?.takeIf { it >= 0L }
+        val description = details.optString("shortDescription", "").trim()
+
+        val thumbArray = details.optJSONObject("thumbnail")?.optJSONArray("thumbnails")
+        val thumbUrl = selectLowResThumbnailUrl(videoId, thumbArray)
+
+        val sd = obj.optJSONObject("streamingData")
+        val normalizedFormats = JSONArray()
+        if (sd != null) {
+            appendInnerTubeFormats(sd.optJSONArray("formats"), normalizedFormats)
+            appendInnerTubeFormats(sd.optJSONArray("adaptiveFormats"), normalizedFormats)
+        }
+        val sizeSummary = estimateFormatSizes(normalizedFormats, durationSec)
+        val resolvedUrl = fallbackUrl.trim().ifEmpty { "https://www.youtube.com/watch?v=$videoId" }
+
+        return VideoPreview(
+            videoId = videoId,
+            title = title,
+            channel = channel,
+            durationSec = durationSec,
+            viewCount = viewCount,
+            description = description,
+            thumbnailUrl = thumbUrl,
+            isPlaylist = false,
+            playlistCount = null,
+            url = resolvedUrl,
+            sizeSummary = sizeSummary,
+        )
+    }
+
+    fun parseOEmbedJson(jsonText: String, videoId: String, fallbackUrl: String): VideoPreview? {
+        val obj = try {
+            JSONObject(jsonText)
+        } catch (_: Exception) {
+            return null
+        }
+        val title = obj.optString("title", "").trim()
+        if (title.isEmpty()) return null
+        val channel = obj.optString("author_name", "").trim().ifEmpty { "bilinmeyen" }
+        val thumbUrl = selectLowResThumbnailUrl(videoId, null)
+            ?: obj.optString("thumbnail_url", "").trim().takeIf { it.startsWith("https://") }
+        val resolvedUrl = fallbackUrl.trim().ifEmpty { "https://www.youtube.com/watch?v=$videoId" }
+
+        return VideoPreview(
+            videoId = videoId.ifEmpty { resolvedUrl },
+            title = title,
+            channel = channel,
+            durationSec = null,
+            viewCount = null,
+            description = "",
+            thumbnailUrl = thumbUrl,
+            isPlaylist = false,
+            playlistCount = null,
+            url = resolvedUrl,
+            sizeSummary = null,
+        )
+    }
+
+    private fun parseFlexibleLong(raw: Any?): Long? {
+        return when (raw) {
+            is Number -> raw.toLong()
+            is String -> raw.trim().toLongOrNull()
+            else -> null
+        }
+    }
+
+    private fun appendInnerTubeFormats(src: JSONArray?, dest: JSONArray) {
+        if (src == null) return
+        for (i in 0 until src.length()) {
+            val item = src.optJSONObject(i) ?: continue
+            val mime = item.optString("mimeType", "").trim().lowercase(Locale.ROOT)
+            val vcodec: String
+            val acodec: String
+            when {
+                mime.startsWith("audio/") -> {
+                    vcodec = "none"
+                    acodec = "audio"
+                }
+                mime.startsWith("video/") -> {
+                    vcodec = "video"
+                    val codecSpec = codecsRegex.find(mime)?.groupValues?.getOrNull(1).orEmpty()
+                    val codecParts = codecSpec.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    val hasMuxedAudio = codecParts.size >= 2 ||
+                        item.has("audioChannels") ||
+                        item.has("audioSampleRate")
+                    acodec = if (hasMuxedAudio) "audio" else "none"
+                }
+                else -> continue
+            }
+
+            val out = JSONObject()
+            out.put("vcodec", vcodec)
+            out.put("acodec", acodec)
+            val height = item.optInt("height", 0)
+            if (height > 0) out.put("height", height)
+            val contentLength = parseFlexibleLong(item.opt("contentLength"))
+            if (contentLength != null && contentLength > 0L) {
+                out.put("filesize", contentLength)
+            }
+            val bitrateBps = (item.opt("bitrate") as? Number)?.toDouble()
+            if (bitrateBps != null && bitrateBps > 0.0) {
+                out.put("tbr", bitrateBps / 1000.0)
+            }
+            dest.put(out)
+        }
     }
 
     fun shouldRetryWithEngineUpdate(errorText: String): Boolean {
